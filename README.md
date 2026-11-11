@@ -15,7 +15,7 @@ Android/iOS ride-hailing app for Pakistan, built with Expo SDK 58 + React Native
 
 Requires **Python 3.11+**, **Node 22.13+**, npm, and Android/iOS device or emulator.
 
-**Backend** (terminal 1):
+**Backend** (terminal 1). Alternatively, start the API using `docker compose up --build` from the repo root:
 
 ```bash
 cd api
