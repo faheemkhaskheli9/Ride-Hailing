@@ -1,0 +1,13 @@
+{
+  "expo": {
+    "name": "RaaHi",
+    "slug": "raahi-ride-hailing",
+    "scheme": "raahi",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": { "supportsTablet": true, "bundleIdentifier": "com.raahi.ridehailing" },
+    "android": { "package": "com.raahi.ridehailing", "permissions": ["ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION"] },
+    "plugins": ["expo-secure-store", ["expo-location", { "locationWhenInUsePermission": "Allow RaaHi to use your location while finding or driving rides." }]]
+  }
+}

@@ -1,0 +1,67 @@
+# RaaHi — Ride Hailing MVP
+
+Android/iOS ride-hailing app for Pakistan, built with Expo SDK 58 + React Native and a FastAPI + SQLite backend. One app supports **rider** and **driver** accounts. This repository starts with a working end-to-end cash-ride prototype, not a production transportation service.
+
+## What works
+
+- Registration, sign-in and secure device session storage; server-side hashed passwords and revocable sessions.
+- Select pickup and destination pins on a native map; request a server-calculated PKR fare estimate and book a ride.
+- Driver profile with car and plate details, online/offline mode, and a list of available ride requests.
+- Atomic acceptance prevents two drivers taking the same ride; start, finish and cancel flows are enforced by the API.
+- Foreground location updates from drivers, live ride status polling every 4 seconds, driver details and ride history.
+- Role checks and authorization tests for booking, cancellation and transitions.
+
+## Quick start
+
+Requires **Python 3.11+**, **Node 22.13+**, npm, and Android/iOS device or emulator.
+
+**Backend** (terminal 1):
+
+```bash
+cd api
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+uvicorn ride_hailing.main:app --host 0.0.0.0 --port 8000 --reload
+# API docs: http://localhost:8000/docs
+```
+
+**Mobile app** (terminal 2):
+
+```bash
+cd mobile
+cp .env.example .env
+# Edit EXPO_PUBLIC_API_URL to http://YOUR_COMPUTER_LAN_IP:8000
+npm install
+npx expo install --fix
+npx expo start
+```
+
+On a real phone, **localhost points to the phone**, not the computer. Both devices must be on the same Wi-Fi for local development. For Android emulator, `http://10.0.2.2:8000` often works. Local plain HTTP is for development only; use HTTPS for real deployments. Android/iOS native map support is bundled in Expo Go for SDK 58, but store builds need a Google Maps API key on Android. Put `GOOGLE_MAPS_API_KEY=...` in the mobile `.env` before creating Android store builds (or set it as an EAS environment secret), and restrict it by package/SHA-1. `.env` is gitignored.
+
+**Test a complete trip:** run the same backend, register a *rider* on one device/emulator, register a *driver* using a different email on another. Driver sets vehicle and plate in Account, then goes online. Rider sets two map pins, requests a ride; driver accepts, starts and completes it. Both accounts see their history.
+
+## Testing
+
+```bash
+cd api
+PYTHONPATH=. pytest -q
+# Optional: ruff check ride_hailing tests
+cd ../mobile
+npm run typecheck
+```
+
+## Boundaries before launch
+
+This is **not deploy-ready for transporting real passengers**. Before any public launch: driver identity/license/vehicle verification and approvals; phone OTP; GPS privacy and consent; safe pickup/destination geocoding; real road routing and ETA (fare currently uses straight-line distance × 1.3); fraud controls, cancellation policies, payment reconciliation, emergency support and incident reporting; rate limiting, audit logs, HTTPS, scalable DB, background driver location with consent, push notifications and independent security review. No in-app payments or navigation are present. Driver requests are service-wide, not distance-matched. The map line is a straight line, not a driving route.
+
+SQLite and foreground-only tracking are deliberately simple for a single-server development MVP. A production fleet needs managed PostgreSQL, geospatial matching, queueing, realtime communications, availability timeouts and operations tooling.
+
+## API
+
+- `POST /auth/register`, `/auth/login`, `/auth/logout`; `GET /me`
+- `PATCH /drivers/me`
+- `POST /rides/quote`, `POST /rides`; `GET /rides/active`, `/rides/available`, `/rides/history`, `/rides/{id}`
+- `POST /rides/{id}/accept`, `/start`, `/complete`, `/cancel`
+
+OpenAPI docs served at `/docs` when the server is running.

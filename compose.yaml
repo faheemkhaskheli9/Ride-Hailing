@@ -1,0 +1,14 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      RIDE_DB_PATH: /srv/data/rides.db
+    volumes:
+      - ride-data:/srv/data
+    restart: unless-stopped
+volumes:
+  ride-data:
