@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS auth_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL,
  subject_hash TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_events_dedupe
+ ON auth_events(event, subject_hash, created_at);
 CREATE TABLE IF NOT EXISTS driver_reviews (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  driver_id TEXT NOT NULL REFERENCES users(id),
@@ -223,8 +225,8 @@ def auth_throttle(request: Request, operation: str, email: str | None = None) ->
             row = conn.execute("""SELECT expires_at, attempts FROM auth_limits
                 WHERE scope=? AND key_hash=?""", (scope, digest)).fetchone()
             if row is not None and row["expires_at"] > now and row["attempts"] >= max_attempts:
-                conn.execute("""INSERT INTO auth_events (event, subject_hash, created_at)
-                    VALUES (?,?,?)""", (operation + "-rate-limit", digest, now))
+                conn.execute("""INSERT OR IGNORE INTO auth_events (event, subject_hash, created_at)
+                    VALUES (?,?,?)""", (operation + "-rate-limit", digest, (now // 60) * 60))
                 conn.commit()
                 raise HTTPException(429, "Too many attempts. Try again later.", headers={
                     "Retry-After": str(max(1, row["expires_at"] - now))
@@ -238,6 +240,7 @@ def auth_throttle(request: Request, operation: str, email: str | None = None) ->
                 expires_at=excluded.expires_at, attempts=excluded.attempts""", item)
         # Bounded store; entries expire and can be discarded safely.
         conn.execute("DELETE FROM auth_limits WHERE expires_at<?", (now,))
+        conn.execute("DELETE FROM auth_events WHERE created_at<?", (now - 30 * 86400,))
         conn.commit()
 
 
@@ -386,9 +389,9 @@ def login(payload: Credentials, request: Request):
         attempted = password_digest(payload.password, row["salt"] if row else "00" * 16)
         expected = row["password_hash"] if row else "0" * len(attempted)
         if not hmac.compare_digest(attempted, expected):
-            conn.execute("""INSERT INTO auth_events (event,subject_hash,created_at)
+            conn.execute("""INSERT OR IGNORE INTO auth_events (event,subject_hash,created_at)
                 VALUES (?,?,?)""", ("login-failed",
-                hashlib.sha256(payload.email.encode("utf-8")).hexdigest(), auth_now()))
+                hashlib.sha256(payload.email.encode("utf-8")).hexdigest(), (auth_now() // 60) * 60))
             raise HTTPException(401, "Invalid email or password")
         token = issue_session(conn, row["id"])
         return {"token": token, "user": public_user(row)}
