@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS rides (
  drop_lng REAL NOT NULL, pickup_address TEXT NOT NULL, drop_address TEXT NOT NULL,
  distance_km REAL NOT NULL, fare_pkr INTEGER NOT NULL,
  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_limits (
+ scope TEXT NOT NULL, key_hash TEXT NOT NULL,
+ expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL,
+ PRIMARY KEY(scope, key_hash)
+);
+CREATE TABLE IF NOT EXISTS auth_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL,
+ subject_hash TEXT NOT NULL, created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS driver_reviews (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -163,11 +172,62 @@ def password_digest(password: str, salt: str) -> str:
 
 
 def issue_session(conn: sqlite3.Connection, user_id: str) -> str:
+    # Cap long-lived revocable sessions and prune expired tokens.
+    conn.execute("DELETE FROM sessions WHERE expires_at<=?", (int(time.time()),))
+    conn.execute("""DELETE FROM sessions WHERE user_id=? AND token_hash NOT IN
+        (SELECT token_hash FROM sessions WHERE user_id=? ORDER BY rowid DESC LIMIT 4)""",
+        (user_id, user_id))
     token = secrets.token_urlsafe(32)
     conn.execute("INSERT INTO sessions VALUES (?,?,?)", (
         hashlib.sha256(token.encode()).hexdigest(), user_id, int(time.time()) + 30 * 86400
     ))
     return token
+
+
+def auth_now() -> int:
+    return int(time.time())
+
+
+def auth_throttle(request: Request, operation: str, email: str | None = None) -> None:
+    """Persistent fixed-duration limits across workers using the shared SQLite DB.
+
+    Trust only the socket peer; X-Forwarded-For must be handled by an explicitly
+    configured trusted reverse proxy, never parsed from arbitrary client headers.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if operation == "register":
+        checks = [("registration-ip", peer, 8, 3600)]
+    else:
+        checks = [
+            ("login-ip", peer, 120, 900),
+            ("login-ip-account", peer + ":" + (email or ""), 6, 900),
+            ("login-account", email or "", 50, 3600),
+        ]
+    now = auth_now()
+    with database() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prepared = []
+        for scope, identifier, max_attempts, seconds in checks:
+            digest = hashlib.sha256((scope + "\\0" + identifier).encode("utf-8")).hexdigest()
+            row = conn.execute("""SELECT expires_at, attempts FROM auth_limits
+                WHERE scope=? AND key_hash=?""", (scope, digest)).fetchone()
+            if row is not None and row["expires_at"] > now and row["attempts"] >= max_attempts:
+                conn.execute("""INSERT INTO auth_events (event, subject_hash, created_at)
+                    VALUES (?,?,?)""", (operation + "-rate-limit", digest, now))
+                conn.commit()
+                raise HTTPException(429, "Too many attempts. Try again later.", headers={
+                    "Retry-After": str(max(1, row["expires_at"] - now))
+                })
+            expires = row["expires_at"] if row is not None and row["expires_at"] > now else now + seconds
+            attempts = row["attempts"] + 1 if row is not None and row["expires_at"] > now else 1
+            prepared.append((scope, digest, expires, attempts))
+        for item in prepared:
+            conn.execute("""INSERT INTO auth_limits (scope,key_hash,expires_at,attempts)
+                VALUES (?,?,?,?) ON CONFLICT(scope,key_hash) DO UPDATE SET
+                expires_at=excluded.expires_at, attempts=excluded.attempts""", item)
+        # Bounded store; entries expire and can be discarded safely.
+        conn.execute("DELETE FROM auth_limits WHERE expires_at<?", (now,))
+        conn.commit()
 
 
 def public_user(row: sqlite3.Row) -> dict:
@@ -266,7 +326,8 @@ def health():
 
 
 @app.post("/auth/register", status_code=201)
-def register(payload: Register):
+def register(payload: Register, request: Request):
+    auth_throttle(request, "register")
     user_id, salt = uuid.uuid4().hex, secrets.token_hex(16)
     with database() as conn:
         try:
@@ -286,10 +347,17 @@ def register(payload: Register):
 
 
 @app.post("/auth/login")
-def login(payload: Credentials):
+def login(payload: Credentials, request: Request):
+    auth_throttle(request, "login", payload.email)
     with database() as conn:
         row = conn.execute("SELECT * FROM users WHERE email=?", (payload.email,)).fetchone()
-        if row is None or not hmac.compare_digest(password_digest(payload.password, row["salt"]), row["password_hash"]):
+        # Same expensive hash for unknown and known emails to reduce enumeration.
+        attempted = password_digest(payload.password, row["salt"] if row else "00" * 16)
+        expected = row["password_hash"] if row else "0" * len(attempted)
+        if not hmac.compare_digest(attempted, expected):
+            conn.execute("""INSERT INTO auth_events (event,subject_hash,created_at)
+                VALUES (?,?,?)""", ("login-failed",
+                hashlib.sha256(payload.email.encode("utf-8")).hexdigest(), auth_now()))
             raise HTTPException(401, "Invalid email or password")
         token = issue_session(conn, row["id"])
         return {"token": token, "user": public_user(row)}

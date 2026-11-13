@@ -77,3 +77,7 @@ python -m ride_hailing.driver_review driver@example.com approve --operator staff
 ```
 
 This operator CLI requires trusted host and database access. `--operator` is an audit label, **not authentication**. Restrict shell/DB permissions; never expose the CLI via a web endpoint. Reviews are written to `driver_reviews`. Changing vehicle details invalidates approval. Accepted trips retain a vehicle/plate snapshot. These safeguards do not replace a documented verification program.
+
+### Authentication abuse protection
+
+Login and registration use SQLite-backed, transactionally updated rate limits rather than process-local dictionaries. A registration IP is limited to 8/hour; logins are limited to 120 per peer IP, 6 per peer-IP/email pair per 15 minutes, and 50 per account/hour. Limits return HTTP 429 and `Retry-After`. Logs record hashed subjects, never plaintext passwords or bearer tokens. The network peer address is used; only enable trusted proxy forwarding with an explicit proxy allowlist. For multi-instance production deployments move this limiter to a shared managed store and add CAPTCHA/abuse monitoring. A high-volume distributed account attack can still cause temporary account throttling; this is a pilot defense, not a complete fraud solution.

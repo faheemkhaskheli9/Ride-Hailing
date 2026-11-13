@@ -230,3 +230,52 @@ def test_vehicle_approval_revoked_on_change_and_trip_vehicle_immutable(client):
     assert changed.json()["vehicle_verification_status"] == "pending"
     assert client.get(f"/rides/{rid}", headers=rider).json()["plate"] == "ABC-123"
     assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 403
+
+
+def test_login_throttle_persists_across_requests_and_recovers(client, monkeypatch):
+    from ride_hailing import main as app_module
+
+    user(client, "rider")
+    time_at = [app_module.auth_now()]
+    monkeypatch.setattr(app_module, "auth_now", lambda: time_at[0])
+    for _ in range(6):
+        res = client.post("/auth/login", json={
+            "email": "rider@example.com", "password": "badpassword"
+        })
+        assert res.status_code == 401, res.text
+    limited = client.post("/auth/login", json={
+        "email": "rider@example.com", "password": "securepassword123"
+    })
+    assert limited.status_code == 429
+    assert int(limited.headers["Retry-After"]) > 0
+    time_at[0] += 901
+    assert client.post("/auth/login", json={
+        "email": "rider@example.com", "password": "securepassword123"
+    }).status_code == 200
+    with database() as conn:
+        event = conn.execute("SELECT * FROM auth_events WHERE event='login-rate-limit'").fetchone()
+        assert event and "rider@example.com" not in str(dict(event))
+        assert "securepassword123" not in str(dict(event))
+
+
+def test_registration_throttle_is_not_memory_only(client):
+    for idx in range(8):
+        created = client.post("/auth/register", json={
+            "name": "Test user", "email": f"new{idx}@example.com",
+            "password": "securepassword123", "role": "rider",
+        })
+        assert created.status_code == 201
+    res = client.post("/auth/register", json={
+        "name": "Test user", "email": "new9@example.com",
+        "password": "securepassword123", "role": "rider",
+    })
+    assert res.status_code == 429
+    assert res.headers.get("Retry-After")
+
+
+def test_missing_email_login_has_uniform_error(client):
+    res = client.post("/auth/login", json={
+        "email": "missing@example.com", "password": "securepassword123"
+    })
+    assert res.status_code == 401
+    assert res.json()["detail"] == "Invalid email or password"
