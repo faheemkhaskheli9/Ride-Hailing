@@ -298,7 +298,8 @@ RIDE_SELECT = """SELECT r.*, u.name AS rider_name, d.name AS driver_name,
  COALESCE(r.accepted_vehicle, dr.vehicle) AS vehicle,
  COALESCE(r.accepted_plate, dr.plate) AS plate,
  CASE WHEN r.status IN ('accepted','started') THEN dr.lat END AS driver_lat,
- CASE WHEN r.status IN ('accepted','started') THEN dr.lng END AS driver_lng
+ CASE WHEN r.status IN ('accepted','started') THEN dr.lng END AS driver_lng,
+ dr.last_seen AS driver_last_seen
  FROM rides r JOIN users u ON u.id=r.rider_id
  LEFT JOIN users d ON d.id=r.driver_id
  LEFT JOIN drivers dr ON dr.user_id=r.driver_id"""
@@ -307,6 +308,7 @@ RIDE_SELECT = """SELECT r.*, u.name AS rider_name, d.name AS driver_name,
 def ride_dict(row: sqlite3.Row, user: dict | None = None, *, offer: bool = False) -> dict:
     """Never expose mutable driver GPS without an explicitly authorized active rider view."""
     result = dict(row)
+    last_seen = result.pop("driver_last_seen", None)
     result.pop("request_key", None)
     result.pop("request_fingerprint", None)
     if offer:
@@ -327,6 +329,7 @@ def ride_dict(row: sqlite3.Row, user: dict | None = None, *, offer: bool = False
         user is not None and user["role"] == "rider"
         and user["id"] == result["rider_id"]
         and result["status"] in ("accepted", "started")
+        and last_seen is not None and last_seen > auth_now() - 75
     ):
         result["driver_lat"] = None
         result["driver_lng"] = None

@@ -338,3 +338,19 @@ def test_booking_idempotency_and_request_expiry(client, monkeypatch):
     })
     assert next_ride.status_code == 201
     assert next_ride.json()["id"] != first.json()["id"]
+
+
+def test_stale_gps_not_published_as_live_driver_location(client, monkeypatch):
+    from ride_hailing import main as app_module
+
+    rider = user(client, "rider")
+    driver = user(client, "driver")
+    vehicle(client, driver)
+    rid = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    client.post(f"/rides/{rid}/accept", headers=driver).raise_for_status()
+    assert client.get(f"/rides/{rid}", headers=rider).json()["driver_lat"] is not None
+    now = app_module.auth_now()
+    monkeypatch.setattr(app_module, "auth_now", lambda: now + 76)
+    detail = client.get(f"/rides/{rid}", headers=rider).json()
+    assert detail["status"] == "accepted"
+    assert detail["driver_lat"] is None and detail["driver_lng"] is None
