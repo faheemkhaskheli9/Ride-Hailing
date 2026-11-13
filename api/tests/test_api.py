@@ -310,3 +310,31 @@ def test_service_bounds_reject_outside_pickup_and_dropoff(client):
     outside = {**RIDE, "dropoff": {"lat": 24.40, "lng": 67.60}}
     assert client.post("/rides/quote", headers=rider, json=outside).status_code == 422
     assert client.post("/rides", headers=rider, json=outside).status_code == 422
+
+
+def test_booking_idempotency_and_request_expiry(client, monkeypatch):
+    from ride_hailing import main as app_module
+
+    rider = user(client, "rider")
+    keyed = {**RIDE, "request_key": "user-action-00001"}
+    first = client.post("/rides", headers=rider, json=keyed)
+    assert first.status_code == 201
+    repeat = client.post("/rides", headers=rider, json=keyed)
+    assert repeat.status_code == 201
+    assert first.json()["id"] == repeat.json()["id"]
+    assert "request_fingerprint" not in repeat.json()
+    assert "request_key" not in repeat.json()
+    changed = {**keyed, "pickup_address": "Different pickup"}
+    assert client.post("/rides", headers=rider, json=changed).status_code == 409
+
+    now = app_module.auth_now()
+    monkeypatch.setattr(app_module, "auth_now", lambda: now + 601)
+    assert client.get("/rides/active", headers=rider).json() is None
+    history = client.get("/rides/history", headers=rider).json()
+    assert history[0]["id"] == first.json()["id"]
+    assert history[0]["cancel_reason"] == "request_expired"
+    next_ride = client.post("/rides", headers=rider, json={
+        **RIDE, "request_key": "user-action-00002"
+    })
+    assert next_ride.status_code == 201
+    assert next_ride.json()["id"] != first.json()["id"]

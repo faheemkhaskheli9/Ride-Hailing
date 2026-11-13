@@ -179,6 +179,10 @@ export default function App() {
   const [plate, setPlate] = useState('');
   const [selected, setSelected] = useState<Ride | null>(null);
   const [busy, setBusy] = useState(false);
+  const bookingKey = useRef<string | null>(null);
+  useEffect(() => { bookingKey.current = null; }, [
+    pickup?.lat, pickup?.lng, dropoff?.lat, dropoff?.lng, pickupAddress, dropAddress,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -332,8 +336,15 @@ export default function App() {
   const book = () => perform(async () => {
     if (!token || !pickup || !dropoff) throw new Error('Tap the map to choose pickup and destination.');
     if (!pickupAddress.trim() || !dropAddress.trim()) throw new Error('Enter pickup and destination labels.');
-    const payload: RideInput = { pickup, dropoff, pickup_address: pickupAddress.trim(), drop_address: dropAddress.trim() };
+    if (!bookingKey.current) {
+      bookingKey.current = `ride-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    }
+    const payload: RideInput = {
+      pickup, dropoff, pickup_address: pickupAddress.trim(), drop_address: dropAddress.trim(),
+      request_key: bookingKey.current,
+    };
     const ride = await request<Ride>('/rides', 'POST', token, payload);
+    bookingKey.current = null;
     setActive(ride);
     setDropoff(null); setDropAddress(''); setFare(null);
   });

@@ -85,3 +85,7 @@ Login and registration use SQLite-backed, transactionally updated rate limits ra
 ### Karachi service bounds and driver GPS presence
 
 `RIDE_SERVICE_BOUNDS=min_lat,min_lng,max_lat,max_lng` (default `24.78,66.90,25.02,67.25`) restricts quote/bookings and driver GPS for the development pilot. This rectangular fence is a temporary approximation, **not** a legally or operationally validated service polygon. Only drivers with a verified account/vehicle, fresh location within 75 seconds and within 8 km of pickup can see/accept an offer. The foreground mobile app obtains a new GPS fix when going online and periodically while active; device/app sleep eventually expires eligibility. Implausible short-interval GPS jumps are rejected but cannot defeat sophisticated GPS spoofing. No background tracking or push recovery is claimed.
+
+### Request expiry and retry safety
+
+Unaccepted requests automatically transition to `cancelled` with `cancel_reason=request_expired` after 10 minutes when a relevant API request next reconciles them (lazy expiry, not a background scheduler). Rider booking sends a `request_key`, persisted per rider with a request fingerprint: retrying the same key and route returns the original ride, while reusing it for a different route returns 409. Client reuses its key across timeout/retry until route details change or a confirmed result arrives. Directed expiring **driver offers** and a production background expiry worker remain future work.

@@ -24,6 +24,7 @@ export type Ride = {
   driver_lat: number | null;
   driver_lng: number | null;
   created_at: number;
+  cancel_reason?: string | null;
 };
-export type RideInput = { pickup: Point; dropoff: Point; pickup_address: string; drop_address: string };
+export type RideInput = { pickup: Point; dropoff: Point; pickup_address: string; drop_address: string; request_key?: string };
 export type Fare = { distance_km: number; fare_pkr: number };

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import math
 import os
 import secrets
@@ -93,13 +94,21 @@ def init_db():
                 "vehicle_verification_status": "TEXT NOT NULL DEFAULT 'pending'",
                 "last_seen": "INTEGER",
             },
-            "rides": {"accepted_vehicle": "TEXT", "accepted_plate": "TEXT"},
+            "rides": {
+                "accepted_vehicle": "TEXT", "accepted_plate": "TEXT",
+                "request_key": "TEXT", "request_fingerprint": "TEXT",
+                "cancel_reason": "TEXT",
+            },
         }
         for table, columns in migrations.items():
             present = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
             for column, sql_type in columns.items():
                 if column not in present:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+        conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_rider_request_key
+            ON rides(rider_id,request_key) WHERE request_key IS NOT NULL""")
+        conn.execute("""UPDATE drivers SET online=0
+            WHERE verification_status!='verified' OR vehicle_verification_status!='verified'""")
         # Legacy trips cannot recover original verified details; freeze current values now.
         conn.execute("""UPDATE rides SET
             accepted_vehicle=(SELECT vehicle FROM drivers WHERE user_id=rides.driver_id),
@@ -155,6 +164,7 @@ class Point(BaseModel):
 
 
 class RideCreate(BaseModel):
+    request_key: str | None = Field(default=None, min_length=10, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
     pickup: Point
     dropoff: Point
     pickup_address: str = Field(min_length=3, max_length=160)
@@ -294,6 +304,8 @@ RIDE_SELECT = """SELECT r.*, u.name AS rider_name, d.name AS driver_name,
 def ride_dict(row: sqlite3.Row, user: dict | None = None, *, offer: bool = False) -> dict:
     """Never expose mutable driver GPS without an explicitly authorized active rider view."""
     result = dict(row)
+    result.pop("request_key", None)
+    result.pop("request_fingerprint", None)
     if offer:
         # Unassigned drivers need only approximate route and fare to decide on an offer.
         return {
@@ -316,6 +328,13 @@ def ride_dict(row: sqlite3.Row, user: dict | None = None, *, offer: bool = False
         result["driver_lat"] = None
         result["driver_lng"] = None
     return result
+
+
+def expire_requested(conn: sqlite3.Connection) -> None:
+    """Lazily expire orphaned requests; all readers/dispatchers reconcile this state."""
+    now = auth_now()
+    conn.execute("""UPDATE rides SET status='cancelled',cancel_reason='request_expired',
+        updated_at=? WHERE status='requested' AND created_at<=?""", (now, now - 600))
 
 
 def get_ride(conn: sqlite3.Connection, ride_id: str) -> sqlite3.Row:
@@ -478,19 +497,36 @@ def quote(payload: RideCreate, user: User):
 def request_ride(payload: RideCreate, user: User):
     require_role(user, "rider")
     price = fare(payload.pickup, payload.dropoff)
-    ride_id, now = uuid.uuid4().hex, int(time.time())
+    fingerprint = hashlib.sha256(json.dumps(
+        payload.model_dump(exclude={"request_key"}), sort_keys=True,
+        separators=(",", ":")).encode("utf-8")).hexdigest()
+    ride_id, now = uuid.uuid4().hex, auth_now()
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        expire_requested(conn)
+        if payload.request_key:
+            previous = conn.execute("""SELECT id, request_fingerprint FROM rides
+                WHERE rider_id=? AND request_key=?""",
+                (user["id"], payload.request_key)).fetchone()
+            if previous:
+                if previous["request_fingerprint"] != fingerprint:
+                    conn.rollback()
+                    raise HTTPException(409, "Idempotency key already used for a different route")
+                result = ride_dict(get_ride(conn, previous["id"]), user)
+                conn.commit()
+                return result
         active = conn.execute("SELECT 1 FROM rides WHERE rider_id=? AND status IN ('requested','accepted','started')", (user["id"],)).fetchone()
         if active:
             conn.rollback()
             raise HTTPException(409, "You already have an active ride")
         conn.execute("""INSERT INTO rides (id,rider_id,status,pickup_lat,pickup_lng,drop_lat,drop_lng,
-            pickup_address,drop_address,distance_km,fare_pkr,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            pickup_address,drop_address,distance_km,fare_pkr,created_at,updated_at,
+            request_key,request_fingerprint)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             ride_id, user["id"], "requested", payload.pickup.lat, payload.pickup.lng,
             payload.dropoff.lat, payload.dropoff.lng, payload.pickup_address,
-            payload.drop_address, price["distance_km"], price["fare_pkr"], now, now
+            payload.drop_address, price["distance_km"], price["fare_pkr"], now, now,
+            payload.request_key, fingerprint
         ))
         result = ride_dict(get_ride(conn, ride_id), user)
         conn.commit()
@@ -501,6 +537,7 @@ def request_ride(payload: RideCreate, user: User):
 def active_ride(user: User):
     column = "r.rider_id" if user["role"] == "rider" else "r.driver_id"
     with database() as conn:
+        expire_requested(conn)
         row = conn.execute(RIDE_SELECT + f" WHERE {column}=? AND r.status IN ('requested','accepted','started') ORDER BY r.created_at DESC LIMIT 1", (user["id"],)).fetchone()
     return ride_dict(row, user) if row else None
 
@@ -509,6 +546,7 @@ def active_ride(user: User):
 def ride_history(user: User):
     column = "r.rider_id" if user["role"] == "rider" else "r.driver_id"
     with database() as conn:
+        expire_requested(conn)
         rows = conn.execute(RIDE_SELECT + f" WHERE {column}=? AND r.status IN ('completed','cancelled') ORDER BY r.created_at DESC LIMIT 50", (user["id"],)).fetchall()
     return [ride_dict(row, user) for row in rows]
 
@@ -517,6 +555,7 @@ def ride_history(user: User):
 def available_rides(user: User):
     require_role(user, "driver")
     with database() as conn:
+        expire_requested(conn)
         driver = conn.execute("""SELECT online, verification_status, vehicle_verification_status,
             lat, lng, last_seen FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
         if (not driver["online"] or driver["verification_status"] != "verified"
@@ -537,6 +576,7 @@ def available_rides(user: User):
 @app.get("/rides/{ride_id}")
 def ride_by_id(ride_id: str, user: User):
     with database() as conn:
+        expire_requested(conn)
         return ride_dict(own_ride(conn, ride_id, user), user)
 
 
@@ -545,6 +585,7 @@ def accept(ride_id: str, user: User):
     require_role(user, "driver")
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        expire_requested(conn)
         driver = conn.execute("""SELECT online,vehicle,plate,verification_status,
             vehicle_verification_status,lat,lng,last_seen
             FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
@@ -619,7 +660,8 @@ def cancel(ride_id: str, user: User):
         if ride["status"] not in ("requested", "accepted"):
             conn.rollback()
             raise HTTPException(409, "Ride can no longer be cancelled in the app")
-        conn.execute("UPDATE rides SET status='cancelled',updated_at=? WHERE id=?", (int(time.time()), ride_id))
+        conn.execute("""UPDATE rides SET status='cancelled', cancel_reason=?, updated_at=?
+            WHERE id=?""", (user["role"] + "_cancelled", auth_now(), ride_id))
         result = ride_dict(get_ride(conn, ride_id), user)
         conn.commit()
     return result
