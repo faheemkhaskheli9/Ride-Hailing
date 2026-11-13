@@ -125,7 +125,7 @@ function RideCard({ ride, currentRole, onAction, busy }: {
       <View style={styles.routeItem}><View style={styles.dotDark} /><View style={{ flex: 1 }}><Text style={styles.routeCaption}>DESTINATION</Text><Text style={styles.routeText}>{ride.drop_address}</Text></View></View>
       <View style={styles.rideMeta}><Text style={styles.metaText}>{ride.distance_km.toFixed(1)} km estimated</Text><Text style={styles.metaText}>Cash payment</Text></View>
       {ride.driver_name && currentRole === 'rider' && <Text style={styles.assigned}>Driver: {ride.driver_name} · {ride.vehicle} · {ride.plate}</Text>}
-      {currentRole === 'driver' && <Text style={styles.assigned}>Passenger: {ride.rider_name}</Text>}
+      {currentRole === 'driver' && ride.rider_name && <Text style={styles.assigned}>Passenger: {ride.rider_name}</Text>}
       {action && onAction && <ActionButton disabled={busy} label={action[1]} onPress={() => onAction(action[0], ride)} />}
       {onAction && ['requested', 'accepted'].includes(ride.status) &&
         (currentRole === 'rider' || currentRole === 'driver' && ride.driver_id) &&

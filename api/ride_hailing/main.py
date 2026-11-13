@@ -186,14 +186,38 @@ def fare(pickup: Point, dropoff: Point) -> dict:
 
 
 RIDE_SELECT = """SELECT r.*, u.name AS rider_name, d.name AS driver_name,
- dr.vehicle AS vehicle, dr.plate AS plate, dr.lat AS driver_lat, dr.lng AS driver_lng
+ dr.vehicle AS vehicle, dr.plate AS plate,
+ CASE WHEN r.status IN ('accepted','started') THEN dr.lat END AS driver_lat,
+ CASE WHEN r.status IN ('accepted','started') THEN dr.lng END AS driver_lng
  FROM rides r JOIN users u ON u.id=r.rider_id
  LEFT JOIN users d ON d.id=r.driver_id
  LEFT JOIN drivers dr ON dr.user_id=r.driver_id"""
 
 
-def ride_dict(row: sqlite3.Row) -> dict:
+def ride_dict(row: sqlite3.Row, user: dict | None = None, *, offer: bool = False) -> dict:
+    """Never expose mutable driver GPS without an explicitly authorized active rider view."""
     result = dict(row)
+    if offer:
+        # Unassigned drivers need only approximate route and fare to decide on an offer.
+        return {
+            "id": result["id"], "status": result["status"], "driver_id": None,
+            "rider_name": None, "driver_name": None, "vehicle": None, "plate": None,
+            "pickup_lat": round(result["pickup_lat"], 2),
+            "pickup_lng": round(result["pickup_lng"], 2),
+            "drop_lat": round(result["drop_lat"], 2),
+            "drop_lng": round(result["drop_lng"], 2),
+            "pickup_address": "Pickup vicinity", "drop_address": "Destination vicinity",
+            "distance_km": result["distance_km"], "fare_pkr": result["fare_pkr"],
+            "created_at": result["created_at"],
+            "driver_lat": None, "driver_lng": None,
+        }
+    if not (
+        user is not None and user["role"] == "rider"
+        and user["id"] == result["rider_id"]
+        and result["status"] in ("accepted", "started")
+    ):
+        result["driver_lat"] = None
+        result["driver_lng"] = None
     return result
 
 
@@ -320,7 +344,7 @@ def request_ride(payload: RideCreate, user: User):
             payload.dropoff.lat, payload.dropoff.lng, payload.pickup_address,
             payload.drop_address, price["distance_km"], price["fare_pkr"], now, now
         ))
-        result = ride_dict(get_ride(conn, ride_id))
+        result = ride_dict(get_ride(conn, ride_id), user)
         conn.commit()
     return result
 
@@ -330,7 +354,7 @@ def active_ride(user: User):
     column = "r.rider_id" if user["role"] == "rider" else "r.driver_id"
     with database() as conn:
         row = conn.execute(RIDE_SELECT + f" WHERE {column}=? AND r.status IN ('requested','accepted','started') ORDER BY r.created_at DESC LIMIT 1", (user["id"],)).fetchone()
-    return ride_dict(row) if row else None
+    return ride_dict(row, user) if row else None
 
 
 @app.get("/rides/history")
@@ -338,7 +362,7 @@ def ride_history(user: User):
     column = "r.rider_id" if user["role"] == "rider" else "r.driver_id"
     with database() as conn:
         rows = conn.execute(RIDE_SELECT + f" WHERE {column}=? AND r.status IN ('completed','cancelled') ORDER BY r.created_at DESC LIMIT 50", (user["id"],)).fetchall()
-    return [ride_dict(row) for row in rows]
+    return [ride_dict(row, user) for row in rows]
 
 
 @app.get("/rides/available")
@@ -349,13 +373,13 @@ def available_rides(user: User):
         if not driver["online"]:
             return []
         rows = conn.execute(RIDE_SELECT + " WHERE r.status='requested' ORDER BY r.created_at ASC LIMIT 30").fetchall()
-    return [ride_dict(row) for row in rows]
+    return [ride_dict(row, offer=True) for row in rows]
 
 
 @app.get("/rides/{ride_id}")
 def ride_by_id(ride_id: str, user: User):
     with database() as conn:
-        return ride_dict(own_ride(conn, ride_id, user))
+        return ride_dict(own_ride(conn, ride_id, user), user)
 
 
 @app.post("/rides/{ride_id}/accept")
@@ -378,7 +402,7 @@ def accept(ride_id: str, user: User):
         if changed.rowcount != 1:
             conn.rollback()
             raise HTTPException(409, "Ride is no longer available")
-        result = ride_dict(get_ride(conn, ride_id))
+        result = ride_dict(get_ride(conn, ride_id), user)
         conn.commit()
     return result
 
@@ -392,7 +416,7 @@ def transition(ride_id: str, user: dict, expected: str, target: str) -> dict:
             conn.rollback()
             raise HTTPException(409, f"Only the assigned driver can change an {expected} ride")
         conn.execute("UPDATE rides SET status=?,updated_at=? WHERE id=?", (target, int(time.time()), ride_id))
-        result = ride_dict(get_ride(conn, ride_id))
+        result = ride_dict(get_ride(conn, ride_id), user)
         conn.commit()
     return result
 
@@ -416,6 +440,6 @@ def cancel(ride_id: str, user: User):
             conn.rollback()
             raise HTTPException(409, "Ride can no longer be cancelled in the app")
         conn.execute("UPDATE rides SET status='cancelled',updated_at=? WHERE id=?", (int(time.time()), ride_id))
-        result = ride_dict(get_ride(conn, ride_id))
+        result = ride_dict(get_ride(conn, ride_id), user)
         conn.commit()
     return result

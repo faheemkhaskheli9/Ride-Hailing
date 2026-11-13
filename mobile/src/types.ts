@@ -17,7 +17,7 @@ export type Ride = {
   drop_address: string;
   distance_km: number;
   fare_pkr: number;
-  rider_name: string;
+  rider_name: string | null;
   driver_name: string | null;
   vehicle: string | null;
   plate: string | null;

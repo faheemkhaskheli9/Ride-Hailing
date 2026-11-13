@@ -140,3 +140,48 @@ def test_only_one_driver_wins_accept_race(client):
         results = list(pool.map(accept, [d1, d2]))
     assert sorted(results) == [200, 409]
     assert client.get(f"/rides/{ride_id}", headers=rider).json()["status"] == "accepted"
+
+
+def test_completed_and_cancelled_rides_never_expose_live_driver_location(client):
+    rider = user(client, "rider")
+    driver = user(client, "driver")
+    outsider = user(client, "rider", "outsider@example.com")
+    vehicle(client, driver)
+    rid = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    assert client.post(f"/rides/{rid}/accept", headers=driver).status_code == 200
+    active = client.get(f"/rides/{rid}", headers=rider).json()
+    assert active["driver_lat"] == 24.87 and active["driver_lng"] == 67.04
+    assert client.get(f"/rides/{rid}", headers=driver).json()["driver_lat"] is None
+
+    assert client.post(f"/rides/{rid}/start", headers=driver).status_code == 200
+    assert client.post(f"/rides/{rid}/complete", headers=driver).status_code == 200
+    client.patch("/drivers/me", headers=driver, json={
+        "location": {"lat": 25.1, "lng": 67.5}
+    }).raise_for_status()
+
+    for url in [f"/rides/{rid}", "/rides/history"]:
+        for actor in [rider, driver]:
+            response = client.get(url, headers=actor)
+            obj = response.json()[0] if url == "/rides/history" else response.json()
+            assert obj["driver_lat"] is None and obj["driver_lng"] is None
+    assert client.get(f"/rides/{rid}", headers=outsider).status_code == 404
+    cancelled_id = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    assert client.post(f"/rides/{cancelled_id}/cancel", headers=rider).status_code == 200
+    assert client.get(f"/rides/{cancelled_id}", headers=rider).json()["driver_lat"] is None
+
+
+def test_driver_offers_do_not_disclose_rider_identity_or_exact_route(client):
+    rider = user(client, "rider")
+    driver = user(client, "driver")
+    vehicle(client, driver)
+    rid = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    offer = next(x for x in client.get("/rides/available", headers=driver).json() if x["id"] == rid)
+    assert "rider_id" not in offer
+    assert offer["rider_name"] is None
+    assert offer["pickup_address"] == "Pickup vicinity"
+    assert offer["drop_address"] == "Destination vicinity"
+    assert offer["pickup_lat"] == round(RIDE["pickup"]["lat"], 2)
+    assert offer["drop_lng"] == round(RIDE["dropoff"]["lng"], 2)
+    assert offer["driver_lat"] is None
+    accepted = client.post(f"/rides/{rid}/accept", headers=driver).json()
+    assert accepted["rider_name"] == "Test rider"
