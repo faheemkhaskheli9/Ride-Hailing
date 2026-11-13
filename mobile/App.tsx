@@ -385,7 +385,8 @@ export default function App() {
               <Text style={[styles.onlineToggleText, online && { color: C.navy }]}>{online ? 'GO OFFLINE' : 'GO ONLINE'}</Text>
             </Pressable>
           </View>
-          {!vehicle || !plate ? <View style={styles.notice}><Text style={styles.noticeText}>Add your vehicle and plate in Account before accepting trips.</Text></View> : null}
+          {profile.driver?.verification_status !== 'verified' || profile.driver?.vehicle_verification_status !== 'verified'
+            ? <View style={styles.notice}><Text style={styles.noticeText}>Driver or vehicle approval is pending or suspended. A staff review is required before you can go online.</Text></View> : null}
           {active ? <><Text style={styles.sectionEyebrow}>CURRENT PASSENGER</Text><RideCard ride={active} currentRole="driver" onAction={actOnRide} busy={busy} /></> : <>
             <Text style={styles.sectionEyebrow}>OPEN REQUESTS</Text>
             <Text style={styles.subheading}>{online ? `${available.length} open rides in the service area` : 'Go online to see ride requests'}</Text>
@@ -407,7 +408,8 @@ export default function App() {
         <View style={styles.accountCard}><Text style={styles.accountName}>{profile.name}</Text><Text style={styles.accountEmail}>{profile.email}</Text><Tag text={profile.role.toUpperCase()} /></View>
         {!isRider && <View style={styles.accountCard}>
           <Text style={styles.accountName}>Your vehicle</Text>
-          <Text style={styles.helper}>Save these details before accepting rides. Driver verification is not yet implemented.</Text>
+          <Text style={styles.helper}>Driver: {profile.driver?.verification_status || 'pending'} · Vehicle: {profile.driver?.vehicle_verification_status || 'pending'}</Text>
+          <Text style={styles.helper}>Saving a changed vehicle or plate resets approval and takes you offline. A staff review is required.</Text>
           <LabeledField title="Vehicle" value={vehicle} onChangeText={setVehicle} placeholder="e.g. Suzuki Alto" />
           <LabeledField title="License plate" value={plate} onChangeText={setPlate} placeholder="e.g. ABC-123" autoCapitalize="characters" />
           <ActionButton label="Save vehicle" disabled={busy} onPress={() => updateDriver({ vehicle, plate })} />

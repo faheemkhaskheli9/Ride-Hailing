@@ -6,7 +6,7 @@ Android/iOS ride-hailing app for Pakistan, built with Expo SDK 58 + React Native
 
 - Registration, sign-in and secure device session storage; server-side hashed passwords and revocable sessions.
 - Select pickup and destination pins on a native map; request a server-calculated PKR fare estimate and book a ride.
-- Driver profile with car and plate details, online/offline mode, and a list of available ride requests.
+- Driver profile with car and plate details, a review-required approval gate, online/offline mode, and redacted available requests.
 - Atomic acceptance prevents two drivers taking the same ride; start, finish and cancel flows are enforced by the API.
 - Foreground location updates from drivers, live ride status polling every 4 seconds, driver details and ride history.
 - Role checks and authorization tests for booking, cancellation and transitions.
@@ -39,7 +39,7 @@ npx expo start
 
 On a real phone, **localhost points to the phone**, not the computer. Both devices must be on the same Wi-Fi for local development. For Android emulator, `http://10.0.2.2:8000` often works. Local plain HTTP is for development only; use HTTPS for real deployments. Android/iOS native map support is bundled in Expo Go for SDK 58, but store builds need a Google Maps API key on Android. Put `GOOGLE_MAPS_API_KEY=...` in the mobile `.env` before creating Android store builds (or set it as an EAS environment secret), and restrict it by package/SHA-1. `.env` is gitignored.
 
-**Test a complete trip:** run the same backend, register a *rider* on one device/emulator, register a *driver* using a different email on another. Driver sets vehicle and plate in Account, then goes online. Rider sets two map pins, requests a ride; driver accepts, starts and completes it. Both accounts see their history.
+**Test a complete trip:** run the same backend, register a *rider* on one device/emulator, register a *driver* using a different email on another. Driver saves vehicle and plate in Account; a trusted backend operator must approve both before the driver can go online. Rider sets two map pins, requests a ride; driver accepts, starts and completes it. Both accounts see their history.
 
 ## Testing
 
@@ -65,3 +65,15 @@ SQLite and foreground-only tracking are deliberately simple for a single-server 
 - `POST /rides/{id}/accept`, `/start`, `/complete`, `/cancel`
 
 OpenAPI docs served at `/docs` when the server is running.
+
+### Local driver approval (closed-development use only)
+
+New and migrated driver accounts are **pending** and cannot go online, view offers or accept rides. Staff must independently inspect the identity, license and vehicle before approval. On the API machine with the correct `RIDE_DB_PATH`:
+
+```bash
+cd api
+python -m ride_hailing.driver_review driver@example.com approve --operator staff-001 --reason VERIFIED-CASE-123
+# To revoke: use 'suspend' instead of 'approve', with an incident/case reference.
+```
+
+This operator CLI requires trusted host and database access. `--operator` is an audit label, **not authentication**. Restrict shell/DB permissions; never expose the CLI via a web endpoint. Reviews are written to `driver_reviews`. Changing vehicle details invalidates approval. Accepted trips retain a vehicle/plate snapshot. These safeguards do not replace a documented verification program.

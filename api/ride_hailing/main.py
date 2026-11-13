@@ -43,6 +43,12 @@ CREATE TABLE IF NOT EXISTS rides (
  distance_km REAL NOT NULL, fare_pkr INTEGER NOT NULL,
  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS driver_reviews (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ driver_id TEXT NOT NULL REFERENCES users(id),
+ reviewer TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL,
+ created_at INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_rides_rider ON rides(rider_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rides_driver ON rides(driver_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rides_status ON rides(status, created_at DESC);
@@ -71,6 +77,24 @@ def init_db():
     with database() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+        # Additive migration preserves existing user accounts and ride history.
+        migrations = {
+            "drivers": {
+                "verification_status": "TEXT NOT NULL DEFAULT 'pending'",
+                "vehicle_verification_status": "TEXT NOT NULL DEFAULT 'pending'",
+            },
+            "rides": {"accepted_vehicle": "TEXT", "accepted_plate": "TEXT"},
+        }
+        for table, columns in migrations.items():
+            present = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, sql_type in columns.items():
+                if column not in present:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+        # Legacy trips cannot recover original verified details; freeze current values now.
+        conn.execute("""UPDATE rides SET
+            accepted_vehicle=(SELECT vehicle FROM drivers WHERE user_id=rides.driver_id),
+            accepted_plate=(SELECT plate FROM drivers WHERE user_id=rides.driver_id)
+            WHERE driver_id IS NOT NULL AND accepted_vehicle IS NULL""")
 
 
 @asynccontextmanager
@@ -186,7 +210,8 @@ def fare(pickup: Point, dropoff: Point) -> dict:
 
 
 RIDE_SELECT = """SELECT r.*, u.name AS rider_name, d.name AS driver_name,
- dr.vehicle AS vehicle, dr.plate AS plate,
+ COALESCE(r.accepted_vehicle, dr.vehicle) AS vehicle,
+ COALESCE(r.accepted_plate, dr.plate) AS plate,
  CASE WHEN r.status IN ('accepted','started') THEN dr.lat END AS driver_lat,
  CASE WHEN r.status IN ('accepted','started') THEN dr.lng END AS driver_lng
  FROM rides r JOIN users u ON u.id=r.rider_id
@@ -282,7 +307,9 @@ def logout(user: User, credentials: Annotated[HTTPAuthorizationCredentials, Depe
 @app.get("/me")
 def me(user: User):
     with database() as conn:
-        driver = conn.execute("SELECT online, vehicle, plate, lat, lng FROM drivers WHERE user_id=?", (user["id"],)).fetchone()
+        driver = conn.execute("""SELECT online, vehicle, plate, lat, lng,
+            verification_status, vehicle_verification_status FROM drivers WHERE user_id=?""",
+            (user["id"],)).fetchone()
     return {**user, "driver": dict(driver) if driver else None}
 
 
@@ -291,15 +318,31 @@ def update_driver(payload: DriverUpdate, user: User):
     require_role(user, "driver")
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        existing = conn.execute("SELECT vehicle, plate FROM drivers WHERE user_id=?", (user["id"],)).fetchone()
+        existing = conn.execute("""SELECT vehicle, plate, verification_status,
+            vehicle_verification_status FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
+        changing_vehicle = (
+            (payload.vehicle is not None and payload.vehicle.strip() != existing["vehicle"])
+            or (payload.plate is not None and payload.plate.strip() != existing["plate"])
+        )
+        active = conn.execute("""SELECT 1 FROM rides WHERE driver_id=?
+            AND status IN ('accepted','started')""", (user["id"],)).fetchone()
+        if changing_vehicle and active:
+            conn.rollback()
+            raise HTTPException(409, "Cannot change vehicle during an active trip")
+        if changing_vehicle and payload.online is True:
+            conn.rollback()
+            raise HTTPException(409, "Save and verify changed vehicle details before going online")
         if payload.online is True:
             new_vehicle = payload.vehicle if payload.vehicle is not None else existing["vehicle"]
             new_plate = payload.plate if payload.plate is not None else existing["plate"]
             if not new_vehicle or not new_vehicle.strip() or not new_plate or not new_plate.strip():
                 conn.rollback()
                 raise HTTPException(422, "Save your vehicle and plate before going online")
+            if (existing["verification_status"] != "verified"
+                    or existing["vehicle_verification_status"] != "verified"):
+                conn.rollback()
+                raise HTTPException(403, "Driver and vehicle approval required before going online")
         if payload.online is False:
-            active = conn.execute("""SELECT 1 FROM rides WHERE driver_id=? AND status IN ('accepted','started')""", (user["id"],)).fetchone()
             if active:
                 conn.rollback()
                 raise HTTPException(409, "Finish or cancel your active ride before going offline")
@@ -310,12 +353,17 @@ def update_driver(payload: DriverUpdate, user: User):
             if value is not None:
                 changes.append(f"{field}=?")
                 args.append(int(value) if field == "online" else value.strip())
+        if changing_vehicle:
+            # Changing a reviewed plate/vehicle revokes both approvals and presence.
+            changes.extend(("verification_status='pending'", "vehicle_verification_status='pending'", "online=0"))
         if payload.location:
             changes.extend(("lat=?", "lng=?"))
             args.extend((payload.location.lat, payload.location.lng))
         if changes:
             conn.execute(f"UPDATE drivers SET {', '.join(changes)} WHERE user_id=?", (*args, user["id"]))
-        result = dict(conn.execute("SELECT online, vehicle, plate, lat, lng FROM drivers WHERE user_id=?", (user["id"],)).fetchone())
+        result = dict(conn.execute("""SELECT online, vehicle, plate, lat, lng,
+            verification_status, vehicle_verification_status FROM drivers WHERE user_id=?""",
+            (user["id"],)).fetchone())
         conn.commit()
     return result
 
@@ -369,8 +417,10 @@ def ride_history(user: User):
 def available_rides(user: User):
     require_role(user, "driver")
     with database() as conn:
-        driver = conn.execute("SELECT online FROM drivers WHERE user_id=?", (user["id"],)).fetchone()
-        if not driver["online"]:
+        driver = conn.execute("""SELECT online, verification_status,
+            vehicle_verification_status FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
+        if (not driver["online"] or driver["verification_status"] != "verified"
+                or driver["vehicle_verification_status"] != "verified"):
             return []
         rows = conn.execute(RIDE_SELECT + " WHERE r.status='requested' ORDER BY r.created_at ASC LIMIT 30").fetchall()
     return [ride_dict(row, offer=True) for row in rows]
@@ -387,7 +437,12 @@ def accept(ride_id: str, user: User):
     require_role(user, "driver")
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        driver = conn.execute("SELECT online,vehicle,plate FROM drivers WHERE user_id=?", (user["id"],)).fetchone()
+        driver = conn.execute("""SELECT online,vehicle,plate,verification_status,
+            vehicle_verification_status FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
+        if (driver["verification_status"] != "verified"
+                or driver["vehicle_verification_status"] != "verified"):
+            conn.rollback()
+            raise HTTPException(403, "Driver and vehicle approval required")
         if not driver["online"]:
             conn.rollback()
             raise HTTPException(409, "Go online before accepting rides")
@@ -398,7 +453,10 @@ def accept(ride_id: str, user: User):
         if active:
             conn.rollback()
             raise HTTPException(409, "Complete your current ride first")
-        changed = conn.execute("UPDATE rides SET driver_id=?,status='accepted',updated_at=? WHERE id=? AND status='requested'", (user["id"], int(time.time()), ride_id))
+        changed = conn.execute("""UPDATE rides SET driver_id=?, status='accepted',
+            accepted_vehicle=?, accepted_plate=?, updated_at=?
+            WHERE id=? AND status='requested'""",
+            (user["id"], driver["vehicle"], driver["plate"], int(time.time()), ride_id))
         if changed.rowcount != 1:
             conn.rollback()
             raise HTTPException(409, "Ride is no longer available")

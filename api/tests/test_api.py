@@ -1,7 +1,8 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from ride_hailing.main import app
+from ride_hailing.main import app, database
+from ride_hailing.driver_review import review_driver
 
 
 @pytest.fixture
@@ -30,10 +31,15 @@ RIDE = {
 
 def vehicle(client, token):
     res = client.patch("/drivers/me", headers=token, json={
-        "online": True, "vehicle": "Suzuki Alto", "plate": "ABC-123",
-        "location": {"lat": 24.87, "lng": 67.04}
+        "vehicle": "Suzuki Alto", "plate": "ABC-123"
     })
-    assert res.status_code == 200
+    assert res.status_code == 200, res.text
+    email = client.get("/me", headers=token).json()["email"]
+    review_driver(email, "approve", "test-reviewer", "test identity and plate")
+    res = client.patch("/drivers/me", headers=token, json={
+        "online": True, "location": {"lat": 24.87, "lng": 67.04}
+    })
+    assert res.status_code == 200, res.text
 
 
 def test_full_ride_lifecycle_and_history(client):
@@ -185,3 +191,42 @@ def test_driver_offers_do_not_disclose_rider_identity_or_exact_route(client):
     assert offer["driver_lat"] is None
     accepted = client.post(f"/rides/{rid}/accept", headers=driver).json()
     assert accepted["rider_name"] == "Test rider"
+
+
+def test_pending_driver_cannot_go_online_or_claim_passenger(client):
+    rider = user(client, "rider")
+    driver = user(client, "driver")
+    rid = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    saved = client.patch("/drivers/me", headers=driver, json={
+        "vehicle": "Toyota Vitz", "plate": "XYZ-019",
+    })
+    assert saved.status_code == 200
+    assert saved.json()["verification_status"] == "pending"
+    assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 403
+    assert client.get("/rides/available", headers=driver).json() == []
+    assert client.post(f"/rides/{rid}/accept", headers=driver).status_code == 403
+    review_driver("driver@example.com", "approve", "staff-123", "manual document check")
+    assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 200
+    assert client.post(f"/rides/{rid}/accept", headers=driver).status_code == 200
+    review_driver("driver@example.com", "suspend", "staff-123", "failed inspection")
+    assert client.get("/rides/available", headers=driver).json() == []
+    assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 403
+    with database() as conn:
+        assert conn.execute("SELECT count(*) FROM driver_reviews").fetchone()[0] == 2
+
+
+def test_vehicle_approval_revoked_on_change_and_trip_vehicle_immutable(client):
+    rider = user(client, "rider")
+    driver = user(client, "driver")
+    vehicle(client, driver)
+    rid = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    assert client.post(f"/rides/{rid}/accept", headers=driver).status_code == 200
+    assert client.patch("/drivers/me", headers=driver, json={"plate": "NEW-444"}).status_code == 409
+    client.post(f"/rides/{rid}/start", headers=driver).raise_for_status()
+    client.post(f"/rides/{rid}/complete", headers=driver).raise_for_status()
+    changed = client.patch("/drivers/me", headers=driver, json={"plate": "NEW-444"})
+    assert changed.status_code == 200
+    assert changed.json()["online"] == 0
+    assert changed.json()["vehicle_verification_status"] == "pending"
+    assert client.get(f"/rides/{rid}", headers=rider).json()["plate"] == "ABC-123"
+    assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 403
