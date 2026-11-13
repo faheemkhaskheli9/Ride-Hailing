@@ -234,6 +234,8 @@ export default function App() {
     if (profile.role === 'driver' && !profile.driver?.online && !active) return;
     let mounted = true;
     let subscription: Location.LocationSubscription | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let heartbeatBusy = false;
     (async () => {
       try {
         const permission = await Location.requestForegroundPermissionsAsync();
@@ -247,6 +249,20 @@ export default function App() {
         } else {
           const initial = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token, { location: current });
           if (mounted) setProfile(old => old ? { ...old, driver: initial } : old);
+          // Refresh genuine device GPS while stationary; no client-only keepalive.
+          heartbeat = setInterval(async () => {
+            if (!mounted || heartbeatBusy) return;
+            heartbeatBusy = true;
+            try {
+              const fix = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+              if (mounted) {
+                const updated = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token,
+                  { location: point(fix.coords.latitude, fix.coords.longitude) });
+                if (mounted) setProfile(old => old ? { ...old, driver: updated } : old);
+              }
+            } catch { /* A failed GPS refresh intentionally lets server presence expire. */ }
+            finally { heartbeatBusy = false; }
+          }, 25000);
           subscription = await Location.watchPositionAsync({ accuracy: Location.Accuracy.Balanced, distanceInterval: 40, timeInterval: 15000 },
             update => {
               if (!mounted) return;
@@ -258,14 +274,15 @@ export default function App() {
         }
       } catch { /* GPS may be unavailable; map pin selection remains usable. */ }
     })();
-    return () => { mounted = false; subscription?.remove(); };
+    return () => { mounted = false; subscription?.remove(); if (heartbeat) clearInterval(heartbeat); };
   }, [token, profile?.role, profile?.driver?.online, active?.id]);
 
   const onAuthenticated = async (session: { token: string; user: User }) => {
     await SecureStore.setItemAsync(TOKEN_KEY, session.token);
     setToken(session.token);
     setProfile({ ...session.user, driver: session.user.role === 'driver'
-      ? { online: 0, vehicle: '', plate: '', lat: null, lng: null } : null });
+      ? { online: 0, vehicle: '', plate: '', lat: null, lng: null, last_seen: null,
+        verification_status: 'pending', vehicle_verification_status: 'pending' } : null });
     setTab('home');
   };
   const logout = async () => {
@@ -321,9 +338,16 @@ export default function App() {
     setDropoff(null); setDropAddress(''); setFare(null);
   });
 
-  const updateDriver = (body: unknown) => perform(async () => {
+  const updateDriver = (body: { online?: boolean; vehicle?: string; plate?: string }) => perform(async () => {
     if (!token) return;
-    const driver = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token, body);
+    let payload: unknown = body;
+    if (body.online === true) {
+      const allowed = await Location.requestForegroundPermissionsAsync();
+      if (allowed.status !== 'granted') throw new Error('Location permission is required to go online.');
+      const gps = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      payload = { ...body, location: point(gps.coords.latitude, gps.coords.longitude) };
+    }
+    const driver = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token, payload);
     setProfile(old => old ? { ...old, driver } : old);
     await refresh(token, 'driver');
   });

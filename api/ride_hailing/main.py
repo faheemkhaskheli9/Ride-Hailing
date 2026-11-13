@@ -91,6 +91,7 @@ def init_db():
             "drivers": {
                 "verification_status": "TEXT NOT NULL DEFAULT 'pending'",
                 "vehicle_verification_status": "TEXT NOT NULL DEFAULT 'pending'",
+                "last_seen": "INTEGER",
             },
             "rides": {"accepted_vehicle": "TEXT", "accepted_plate": "TEXT"},
         }
@@ -261,7 +262,18 @@ def km_between(a: Point, b: Point) -> float:
     return 6371.0 * 2 * math.asin(math.sqrt(min(1.0, h)))
 
 
+def service_zone_contains(location: Point) -> bool:
+    """Temporary configurable rectangular Karachi pilot fence, not a road polygon."""
+    bounds = [float(n) for n in os.environ.get(
+        "RIDE_SERVICE_BOUNDS", "24.78,66.90,25.02,67.25").split(",")]
+    if len(bounds) != 4 or bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+        raise RuntimeError("RIDE_SERVICE_BOUNDS must be min_lat,min_lng,max_lat,max_lng")
+    return bounds[0] <= location.lat <= bounds[2] and bounds[1] <= location.lng <= bounds[3]
+
+
 def fare(pickup: Point, dropoff: Point) -> dict:
+    if not service_zone_contains(pickup) or not service_zone_contains(dropoff):
+        raise HTTPException(422, "Ride is outside the supported pilot service area")
     # Road distance factor is a placeholder; do not treat as road-routing accuracy.
     km = round(km_between(pickup, dropoff) * 1.3, 2)
     if km < 0.3:
@@ -376,7 +388,7 @@ def logout(user: User, credentials: Annotated[HTTPAuthorizationCredentials, Depe
 def me(user: User):
     with database() as conn:
         driver = conn.execute("""SELECT online, vehicle, plate, lat, lng,
-            verification_status, vehicle_verification_status FROM drivers WHERE user_id=?""",
+            verification_status, vehicle_verification_status, last_seen FROM drivers WHERE user_id=?""",
             (user["id"],)).fetchone()
     return {**user, "driver": dict(driver) if driver else None}
 
@@ -387,7 +399,8 @@ def update_driver(payload: DriverUpdate, user: User):
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute("""SELECT vehicle, plate, verification_status,
-            vehicle_verification_status FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
+            vehicle_verification_status, lat, lng, last_seen
+            FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
         changing_vehicle = (
             (payload.vehicle is not None and payload.vehicle.strip() != existing["vehicle"])
             or (payload.plate is not None and payload.plate.strip() != existing["plate"])
@@ -400,7 +413,26 @@ def update_driver(payload: DriverUpdate, user: User):
         if changing_vehicle and payload.online is True:
             conn.rollback()
             raise HTTPException(409, "Save and verify changed vehicle details before going online")
+        now = auth_now()
+        if payload.location:
+            if not service_zone_contains(payload.location):
+                conn.rollback()
+                raise HTTPException(422, "Driver location outside supported service area")
+            if existing["last_seen"] and existing["lat"] is not None and existing["lng"] is not None:
+                elapsed = max(0, now - existing["last_seen"])
+                prev = Point(lat=existing["lat"], lng=existing["lng"])
+                if elapsed < 300 and km_between(prev, payload.location) > (0.5 + elapsed * 0.05):
+                    conn.rollback()
+                    raise HTTPException(422, "Implausible driver location jump")
         if payload.online is True:
+            recent_location = bool(
+                payload.location or (existing["last_seen"] is not None
+                and existing["last_seen"] > now - 75
+                and existing["lat"] is not None and existing["lng"] is not None)
+            )
+            if not recent_location:
+                conn.rollback()
+                raise HTTPException(409, "Current GPS is required before going online")
             new_vehicle = payload.vehicle if payload.vehicle is not None else existing["vehicle"]
             new_plate = payload.plate if payload.plate is not None else existing["plate"]
             if not new_vehicle or not new_vehicle.strip() or not new_plate or not new_plate.strip():
@@ -425,12 +457,12 @@ def update_driver(payload: DriverUpdate, user: User):
             # Changing a reviewed plate/vehicle revokes both approvals and presence.
             changes.extend(("verification_status='pending'", "vehicle_verification_status='pending'", "online=0"))
         if payload.location:
-            changes.extend(("lat=?", "lng=?"))
-            args.extend((payload.location.lat, payload.location.lng))
+            changes.extend(("lat=?", "lng=?", "last_seen=?"))
+            args.extend((payload.location.lat, payload.location.lng, now))
         if changes:
             conn.execute(f"UPDATE drivers SET {', '.join(changes)} WHERE user_id=?", (*args, user["id"]))
         result = dict(conn.execute("""SELECT online, vehicle, plate, lat, lng,
-            verification_status, vehicle_verification_status FROM drivers WHERE user_id=?""",
+            verification_status, vehicle_verification_status, last_seen FROM drivers WHERE user_id=?""",
             (user["id"],)).fetchone())
         conn.commit()
     return result
@@ -485,13 +517,21 @@ def ride_history(user: User):
 def available_rides(user: User):
     require_role(user, "driver")
     with database() as conn:
-        driver = conn.execute("""SELECT online, verification_status,
-            vehicle_verification_status FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
+        driver = conn.execute("""SELECT online, verification_status, vehicle_verification_status,
+            lat, lng, last_seen FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
         if (not driver["online"] or driver["verification_status"] != "verified"
-                or driver["vehicle_verification_status"] != "verified"):
+                or driver["vehicle_verification_status"] != "verified"
+                or driver["last_seen"] is None or driver["last_seen"] <= auth_now() - 75
+                or driver["lat"] is None or driver["lng"] is None):
             return []
-        rows = conn.execute(RIDE_SELECT + " WHERE r.status='requested' ORDER BY r.created_at ASC LIMIT 30").fetchall()
-    return [ride_dict(row, offer=True) for row in rows]
+        where = Point(lat=driver["lat"], lng=driver["lng"])
+        if not service_zone_contains(where):
+            return []
+        rows = conn.execute(RIDE_SELECT + """ WHERE r.status='requested'
+            ORDER BY r.created_at ASC LIMIT 300""").fetchall()
+    nearby = [row for row in rows if km_between(
+        where, Point(lat=row["pickup_lat"], lng=row["pickup_lng"])) <= 8.0]
+    return [ride_dict(row, offer=True) for row in nearby[:30]]
 
 
 @app.get("/rides/{ride_id}")
@@ -506,7 +546,8 @@ def accept(ride_id: str, user: User):
     with database() as conn:
         conn.execute("BEGIN IMMEDIATE")
         driver = conn.execute("""SELECT online,vehicle,plate,verification_status,
-            vehicle_verification_status FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
+            vehicle_verification_status,lat,lng,last_seen
+            FROM drivers WHERE user_id=?""", (user["id"],)).fetchone()
         if (driver["verification_status"] != "verified"
                 or driver["vehicle_verification_status"] != "verified"):
             conn.rollback()
@@ -517,6 +558,19 @@ def accept(ride_id: str, user: User):
         if not driver["vehicle"] or not driver["plate"]:
             conn.rollback()
             raise HTTPException(422, "Add vehicle and plate details first")
+        if driver["last_seen"] is None or driver["last_seen"] <= auth_now() - 75:
+            conn.rollback()
+            raise HTTPException(409, "Driver GPS is stale; reconnect before accepting")
+        location = Point(lat=driver["lat"], lng=driver["lng"])
+        if not service_zone_contains(location):
+            conn.rollback()
+            raise HTTPException(409, "Driver is outside supported service area")
+        requested = conn.execute("""SELECT pickup_lat,pickup_lng FROM rides
+            WHERE id=? AND status='requested'""", (ride_id,)).fetchone()
+        if (requested is None or km_between(location, Point(
+                lat=requested["pickup_lat"], lng=requested["pickup_lng"])) > 8.0):
+            conn.rollback()
+            raise HTTPException(409, "Request is unavailable or outside dispatch radius")
         active = conn.execute("SELECT 1 FROM rides WHERE driver_id=? AND status IN ('accepted','started')", (user["id"],)).fetchone()
         if active:
             conn.rollback()

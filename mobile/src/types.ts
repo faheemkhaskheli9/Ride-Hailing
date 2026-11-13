@@ -1,7 +1,7 @@
 export type Role = 'rider' | 'driver';
 export type Point = { lat: number; lng: number };
 export type User = { id: string; name: string; email: string; role: Role };
-export type DriverInfo = { online: number; vehicle: string; plate: string; lat: number | null; lng: number | null; verification_status: 'pending' | 'verified' | 'suspended'; vehicle_verification_status: 'pending' | 'verified' | 'suspended' };
+export type DriverInfo = { online: number; vehicle: string; plate: string; lat: number | null; lng: number | null; verification_status: 'pending' | 'verified' | 'suspended'; vehicle_verification_status: 'pending' | 'verified' | 'suspended'; last_seen: number | null };
 export type Profile = User & { driver: DriverInfo | null };
 export type RideStatus = 'requested' | 'accepted' | 'started' | 'completed' | 'cancelled';
 export type Ride = {

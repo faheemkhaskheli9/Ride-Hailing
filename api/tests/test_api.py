@@ -162,7 +162,7 @@ def test_completed_and_cancelled_rides_never_expose_live_driver_location(client)
     assert client.post(f"/rides/{rid}/start", headers=driver).status_code == 200
     assert client.post(f"/rides/{rid}/complete", headers=driver).status_code == 200
     client.patch("/drivers/me", headers=driver, json={
-        "location": {"lat": 25.1, "lng": 67.5}
+        "location": {"lat": 24.871, "lng": 67.041}
     }).raise_for_status()
 
     for url in [f"/rides/{rid}", "/rides/history"]:
@@ -206,7 +206,9 @@ def test_pending_driver_cannot_go_online_or_claim_passenger(client):
     assert client.get("/rides/available", headers=driver).json() == []
     assert client.post(f"/rides/{rid}/accept", headers=driver).status_code == 403
     review_driver("driver@example.com", "approve", "staff-123", "manual document check")
-    assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 200
+    assert client.patch("/drivers/me", headers=driver, json={
+        "online": True, "location": {"lat": 24.87, "lng": 67.04}
+    }).status_code == 200
     assert client.post(f"/rides/{rid}/accept", headers=driver).status_code == 200
     review_driver("driver@example.com", "suspend", "staff-123", "failed inspection")
     assert client.get("/rides/available", headers=driver).json() == []
@@ -279,3 +281,32 @@ def test_missing_email_login_has_uniform_error(client):
     })
     assert res.status_code == 401
     assert res.json()["detail"] == "Invalid email or password"
+
+
+def test_driver_presence_expiry_distance_and_location_spoofing(client, monkeypatch):
+    from ride_hailing import main as app_module
+
+    rider = user(client, "rider")
+    driver = user(client, "driver")
+    vehicle(client, driver)
+    requested = client.post("/rides", headers=rider, json=RIDE).json()["id"]
+    assert any(x["id"] == requested for x in client.get("/rides/available", headers=driver).json())
+    res = client.patch("/drivers/me", headers=driver, json={
+        "location": {"lat": 33.68, "lng": 73.04}
+    })
+    assert res.status_code == 422
+    res = client.patch("/drivers/me", headers=driver, json={
+        "location": {"lat": 24.99, "lng": 67.19}
+    })
+    assert res.status_code == 422
+    current = app_module.auth_now()
+    monkeypatch.setattr(app_module, "auth_now", lambda: current + 76)
+    assert client.get("/rides/available", headers=driver).json() == []
+    assert client.post(f"/rides/{requested}/accept", headers=driver).status_code == 409
+
+
+def test_service_bounds_reject_outside_pickup_and_dropoff(client):
+    rider = user(client, "rider")
+    outside = {**RIDE, "dropoff": {"lat": 24.40, "lng": 67.60}}
+    assert client.post("/rides/quote", headers=rider, json=outside).status_code == 422
+    assert client.post("/rides", headers=rider, json=outside).status_code == 422
