@@ -93,7 +93,7 @@ def test_driver_access_and_cancel_permissions(client):
     ride_id = created.json()["id"]
     assert client.get(f"/rides/{ride_id}", headers=outsider).status_code == 404
     assert client.post(f"/rides/{ride_id}/cancel", headers=outsider).status_code == 404
-    assert client.post(f"/rides/{ride_id}/accept", headers=off_driver).status_code == 409
+    assert client.post(f"/rides/{ride_id}/accept", headers=off_driver).status_code == 403
     vehicle(client, off_driver)
     assert client.post(f"/rides/{ride_id}/accept", headers=off_driver).status_code == 200
     assert client.post(f"/rides/{ride_id}/cancel", headers=rider).json()["status"] == "cancelled"
@@ -116,7 +116,7 @@ def test_driver_must_have_vehicle_and_one_active_ride(client):
     assert client.patch("/drivers/me", headers=driver, json={"online": True}).status_code == 422
     first = client.post("/rides", headers=rider1, json=RIDE).json()["id"]
     second = client.post("/rides", headers=rider2, json=RIDE).json()["id"]
-    assert client.post(f"/rides/{first}/accept", headers=driver).status_code == 409
+    assert client.post(f"/rides/{first}/accept", headers=driver).status_code == 403
     vehicle(client, driver)
     assert client.post(f"/rides/{first}/accept", headers=driver).status_code == 200
     assert client.post(f"/rides/{second}/accept", headers=driver).status_code == 409
