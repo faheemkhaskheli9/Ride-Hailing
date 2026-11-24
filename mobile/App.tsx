@@ -125,7 +125,7 @@ function RideCard({ ride, currentRole, onAction, busy }: {
       <View style={styles.routeItem}><View style={styles.dotDark} /><View style={{ flex: 1 }}><Text style={styles.routeCaption}>DESTINATION</Text><Text style={styles.routeText}>{ride.drop_address}</Text></View></View>
       <View style={styles.rideMeta}><Text style={styles.metaText}>{ride.distance_km.toFixed(1)} km estimated</Text><Text style={styles.metaText}>Cash payment</Text></View>
       {ride.driver_name && currentRole === 'rider' && <Text style={styles.assigned}>Driver: {ride.driver_name} · {ride.vehicle} · {ride.plate}</Text>}
-      {currentRole === 'driver' && <Text style={styles.assigned}>Passenger: {ride.rider_name}</Text>}
+      {currentRole === 'driver' && ride.rider_name && <Text style={styles.assigned}>Passenger: {ride.rider_name}</Text>}
       {action && onAction && <ActionButton disabled={busy} label={action[1]} onPress={() => onAction(action[0], ride)} />}
       {onAction && ['requested', 'accepted'].includes(ride.status) &&
         (currentRole === 'rider' || currentRole === 'driver' && ride.driver_id) &&
@@ -179,6 +179,10 @@ export default function App() {
   const [plate, setPlate] = useState('');
   const [selected, setSelected] = useState<Ride | null>(null);
   const [busy, setBusy] = useState(false);
+  const bookingKey = useRef<string | null>(null);
+  useEffect(() => { bookingKey.current = null; }, [
+    pickup?.lat, pickup?.lng, dropoff?.lat, dropoff?.lng, pickupAddress, dropAddress,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -234,6 +238,8 @@ export default function App() {
     if (profile.role === 'driver' && !profile.driver?.online && !active) return;
     let mounted = true;
     let subscription: Location.LocationSubscription | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let heartbeatBusy = false;
     (async () => {
       try {
         const permission = await Location.requestForegroundPermissionsAsync();
@@ -247,6 +253,20 @@ export default function App() {
         } else {
           const initial = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token, { location: current });
           if (mounted) setProfile(old => old ? { ...old, driver: initial } : old);
+          // Refresh genuine device GPS while stationary; no client-only keepalive.
+          heartbeat = setInterval(async () => {
+            if (!mounted || heartbeatBusy) return;
+            heartbeatBusy = true;
+            try {
+              const fix = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+              if (mounted) {
+                const updated = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token,
+                  { location: point(fix.coords.latitude, fix.coords.longitude) });
+                if (mounted) setProfile(old => old ? { ...old, driver: updated } : old);
+              }
+            } catch { /* A failed GPS refresh intentionally lets server presence expire. */ }
+            finally { heartbeatBusy = false; }
+          }, 25000);
           subscription = await Location.watchPositionAsync({ accuracy: Location.Accuracy.Balanced, distanceInterval: 40, timeInterval: 15000 },
             update => {
               if (!mounted) return;
@@ -258,14 +278,15 @@ export default function App() {
         }
       } catch { /* GPS may be unavailable; map pin selection remains usable. */ }
     })();
-    return () => { mounted = false; subscription?.remove(); };
+    return () => { mounted = false; subscription?.remove(); if (heartbeat) clearInterval(heartbeat); };
   }, [token, profile?.role, profile?.driver?.online, active?.id]);
 
   const onAuthenticated = async (session: { token: string; user: User }) => {
     await SecureStore.setItemAsync(TOKEN_KEY, session.token);
     setToken(session.token);
     setProfile({ ...session.user, driver: session.user.role === 'driver'
-      ? { online: 0, vehicle: '', plate: '', lat: null, lng: null } : null });
+      ? { online: 0, vehicle: '', plate: '', lat: null, lng: null, last_seen: null,
+        verification_status: 'pending', vehicle_verification_status: 'pending' } : null });
     setTab('home');
   };
   const logout = async () => {
@@ -315,15 +336,29 @@ export default function App() {
   const book = () => perform(async () => {
     if (!token || !pickup || !dropoff) throw new Error('Tap the map to choose pickup and destination.');
     if (!pickupAddress.trim() || !dropAddress.trim()) throw new Error('Enter pickup and destination labels.');
-    const payload: RideInput = { pickup, dropoff, pickup_address: pickupAddress.trim(), drop_address: dropAddress.trim() };
+    if (!bookingKey.current) {
+      bookingKey.current = `ride-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+    }
+    const payload: RideInput = {
+      pickup, dropoff, pickup_address: pickupAddress.trim(), drop_address: dropAddress.trim(),
+      request_key: bookingKey.current,
+    };
     const ride = await request<Ride>('/rides', 'POST', token, payload);
+    bookingKey.current = null;
     setActive(ride);
     setDropoff(null); setDropAddress(''); setFare(null);
   });
 
-  const updateDriver = (body: unknown) => perform(async () => {
+  const updateDriver = (body: { online?: boolean; vehicle?: string; plate?: string }) => perform(async () => {
     if (!token) return;
-    const driver = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token, body);
+    let payload: unknown = body;
+    if (body.online === true) {
+      const allowed = await Location.requestForegroundPermissionsAsync();
+      if (allowed.status !== 'granted') throw new Error('Location permission is required to go online.');
+      const gps = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+      payload = { ...body, location: point(gps.coords.latitude, gps.coords.longitude) };
+    }
+    const driver = await request<NonNullable<Profile['driver']>>('/drivers/me', 'PATCH', token, payload);
     setProfile(old => old ? { ...old, driver } : old);
     await refresh(token, 'driver');
   });
@@ -385,7 +420,8 @@ export default function App() {
               <Text style={[styles.onlineToggleText, online && { color: C.navy }]}>{online ? 'GO OFFLINE' : 'GO ONLINE'}</Text>
             </Pressable>
           </View>
-          {!vehicle || !plate ? <View style={styles.notice}><Text style={styles.noticeText}>Add your vehicle and plate in Account before accepting trips.</Text></View> : null}
+          {profile.driver?.verification_status !== 'verified' || profile.driver?.vehicle_verification_status !== 'verified'
+            ? <View style={styles.notice}><Text style={styles.noticeText}>Driver or vehicle approval is pending or suspended. A staff review is required before you can go online.</Text></View> : null}
           {active ? <><Text style={styles.sectionEyebrow}>CURRENT PASSENGER</Text><RideCard ride={active} currentRole="driver" onAction={actOnRide} busy={busy} /></> : <>
             <Text style={styles.sectionEyebrow}>OPEN REQUESTS</Text>
             <Text style={styles.subheading}>{online ? `${available.length} open rides in the service area` : 'Go online to see ride requests'}</Text>
@@ -407,7 +443,8 @@ export default function App() {
         <View style={styles.accountCard}><Text style={styles.accountName}>{profile.name}</Text><Text style={styles.accountEmail}>{profile.email}</Text><Tag text={profile.role.toUpperCase()} /></View>
         {!isRider && <View style={styles.accountCard}>
           <Text style={styles.accountName}>Your vehicle</Text>
-          <Text style={styles.helper}>Save these details before accepting rides. Driver verification is not yet implemented.</Text>
+          <Text style={styles.helper}>Driver: {profile.driver?.verification_status || 'pending'} · Vehicle: {profile.driver?.vehicle_verification_status || 'pending'}</Text>
+          <Text style={styles.helper}>Saving a changed vehicle or plate resets approval and takes you offline. A staff review is required.</Text>
           <LabeledField title="Vehicle" value={vehicle} onChangeText={setVehicle} placeholder="e.g. Suzuki Alto" />
           <LabeledField title="License plate" value={plate} onChangeText={setPlate} placeholder="e.g. ABC-123" autoCapitalize="characters" />
           <ActionButton label="Save vehicle" disabled={busy} onPress={() => updateDriver({ vehicle, plate })} />
