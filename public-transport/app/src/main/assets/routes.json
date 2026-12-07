@@ -1,0 +1,45 @@
+[
+  {
+    "id": "demo-bus",
+    "city": "Karachi",
+    "mode": "Bus",
+    "name": "Example city bus",
+    "stops": [
+      "Example Stop A",
+      "Example Stop B",
+      "Example Stop C"
+    ],
+    "minFare": 50,
+    "maxFare": 100,
+    "source": "Synthetic test fixture, not an operator fare",
+    "verified": false
+  },
+  {
+    "id": "demo-van",
+    "city": "Karachi",
+    "mode": "Van",
+    "name": "Example local van",
+    "stops": [
+      "Example Stop B",
+      "Example Stop D"
+    ],
+    "minFare": null,
+    "maxFare": null,
+    "source": "Synthetic test fixture",
+    "verified": false
+  },
+  {
+    "id": "demo-train",
+    "city": "Intercity",
+    "mode": "Train",
+    "name": "Example intercity train",
+    "stops": [
+      "Example Station A",
+      "Example Station B"
+    ],
+    "minFare": null,
+    "maxFare": null,
+    "source": "Synthetic test fixture",
+    "verified": false
+  }
+]
